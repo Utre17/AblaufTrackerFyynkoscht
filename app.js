@@ -2,7 +2,9 @@
   const cfg = window.APP_CONFIG || {};
   const tz = cfg.TIMEZONE || 'Europe/Zurich';
   const supabase = (cfg.SUPABASE_URL && cfg.ANON_KEY)
-    ? window.supabase.createClient(cfg.SUPABASE_URL, cfg.ANON_KEY)
+    ? window.supabase.createClient(cfg.SUPABASE_URL, cfg.ANON_KEY, {
+        auth: { persistSession: true, autoRefreshToken: true }
+      })
     : null;
   let productsCache = [];
   let activeAllQuery = '';
@@ -331,11 +333,10 @@
     let inserted = 0;
     for (let i = 0; i < payload.length; i += chunkSize) {
       const chunk = payload.slice(i, i + chunkSize);
-      const { data, error } = await supabase
+      const data = await protectedWrite(() => supabase
         .from('products')
         .upsert(chunk, { onConflict: 'name' })
-        .select();
-      if (error) throw error;
+        .select());
       inserted += (data || []).length;
     }
     // refresh cache
@@ -343,46 +344,108 @@
     return { inserted };
   }
 
-  // Auth
-  async function refreshAuthUI() {
-    if (!supabase) return;
-    const { data: { user } } = await supabase.auth.getUser();
-    if (user) {
-      el.btnNavLogin.style.display = 'none';
-      el.btnNavLogout.style.display = '';
-      el.authEmail.style.display = '';
-      el.authEmail.textContent = `Angemeldet: ${user.email || ''}`;
-      // If currently on auth view, switch to main
-      if (views.auth.classList.contains('active')) setActiveView('new');
-    } else {
-      el.btnNavLogin.style.display = '';
-      el.btnNavLogout.style.display = 'none';
-      el.authEmail.style.display = 'none';
-      el.authEmail.textContent = '';
+  // Auth: the event callback must not call another Auth API while its lock is held.
+  let returnView = 'new';
+  let initialLoadFailed = false;
+  const loginRequiredMessage = 'Bitte erneut anmelden und die Aktion wiederholen.';
+
+  function renderAuthUI(session) {
+    const user = session && session.user;
+    el.btnNavLogin.style.display = user ? 'none' : '';
+    el.btnNavLogout.style.display = user ? '' : 'none';
+    el.authEmail.style.display = user ? '' : 'none';
+    el.authEmail.textContent = user ? `Angemeldet: ${user.email || ''}` : '';
+  }
+
+  function openLogin() {
+    const current = Object.keys(views).find(k => views[k].classList.contains('active'));
+    if (current && current !== 'auth') returnView = current;
+    setActiveView('auth');
+  }
+
+  function requireLogin() {
+    renderAuthUI(null);
+    openLogin();
+    showToast(loginRequiredMessage, 4000);
+    return new Error(loginRequiredMessage);
+  }
+
+  function isAuthError(error, status) {
+    return status === 401 || (error && (
+      error.status === 401 || error.name === 'AuthSessionMissingError' ||
+      ['PGRST301', 'PGRST303', 'session_not_found', 'session_expired',
+       'refresh_token_not_found', 'refresh_token_already_used', 'bad_jwt'].includes(error.code)
+    ));
+  }
+
+  async function requireWriteSession() {
+    await ensureClient();
+    // getSession refreshes an expiring token using the SDK's own single-flight lock.
+    const { data, error } = await supabase.auth.getSession();
+    if (error) {
+      if (isAuthError(error) || error.status === 400) throw requireLogin();
+      throw error;
     }
+    if (!data || !data.session) throw requireLogin();
+    // Validate against Auth, rather than trusting local storage alone.
+    const { data: verified, error: authError } = await supabase.auth.getUser();
+    if (authError) {
+      if (isAuthError(authError) || authError.status === 403) throw requireLogin();
+      throw authError;
+    }
+    if (!verified || !verified.user) throw requireLogin();
+    renderAuthUI(data.session);
+  }
+
+  async function protectedWrite(operation) {
+    await requireWriteSession();
+    const result = await operation();
+    if (result.error) {
+      if (isAuthError(result.error, result.status)) throw requireLogin();
+      throw result.error;
+    }
+    return result.data;
   }
 
   async function signIn() {
+    if (el.btnLogin.disabled) return;
+    el.btnLogin.disabled = true;
     try {
       await ensureClient();
       const email = el.loginEmail.value.trim();
       const password = el.loginPassword.value;
-      const { error } = await supabase.auth.signInWithPassword({ email, password });
+      const { data, error } = await supabase.auth.signInWithPassword({ email, password });
       if (error) throw error;
-      await refreshAuthUI();
-      await loadAll();
-      setActiveView('new');
+      if (!data || !data.session) throw new Error('Keine Sitzung erhalten.');
+      renderAuthUI(data.session);
+      el.loginPassword.value = '';
+      // Public reads normally loaded at startup; only reload if they failed.
+      if (initialLoadFailed) {
+        const selected = el.productSelect.value;
+        const draft = el.newProductName.value;
+        try {
+          await loadAll();
+          if (selected) el.productSelect.value = selected;
+          el.newProductName.value = draft;
+          initialLoadFailed = false;
+        } catch (_) { showToast('Daten konnten nicht geladen werden. Bitte Seite neu laden.', 4000); }
+      }
+      // Keep delivery form values and current view after reauthentication.
+      setActiveView(returnView);
+      showToast('Angemeldet. Bitte die Aktion erneut ausführen.', 3000);
     } catch (e) {
       alert('Anmeldung fehlgeschlagen: ' + e.message);
+    } finally {
+      el.btnLogin.disabled = false;
     }
   }
 
   async function signOut() {
     try {
       await ensureClient();
-      await supabase.auth.signOut();
-      await refreshAuthUI();
-      await loadAll();
+      const { error } = await supabase.auth.signOut({ scope: 'local' });
+      if (error) throw error;
+      renderAuthUI(null);
     } catch (e) {
       alert('Abmelden fehlgeschlagen: ' + e.message);
     }
@@ -402,13 +465,11 @@
 
   async function insertProduct(name) {
     await ensureClient();
-    const { data, error } = await supabase
+    return await protectedWrite(() => supabase
       .from('products')
       .insert({ name, min_required: normalizeMinRequired() })
       .select()
-      .single();
-    if (error) throw error;
-    return data;
+      .single());
   }
 
   async function hasExistingActiveItem(product_id, expiry) {
@@ -434,17 +495,17 @@
       status: 'Aktiv',
       notice_level: 'Keine',
     };
-    const { error } = await supabase.from('items').insert(payload);
-    if (error) throw error;
+    await protectedWrite(() => supabase.from('items').insert(payload));
   }
 
   async function archiveItem(id) {
     await ensureClient();
-    const { error } = await supabase
+    const data = await protectedWrite(() => supabase
       .from('items')
       .update({ status: 'Archiviert' })
-      .eq('id', id);
-    if (error) throw error;
+      .eq('id', id)
+      .select('id'));
+    if (!data || data.length !== 1) throw new Error('Keine Charge aktualisiert. Bitte neu laden und erneut versuchen.');
   }
 
   async function fetchActiveSoon() {
@@ -529,8 +590,8 @@
 
   async function updateProductMeta(id, patch) {
     await ensureClient();
-    const { error } = await supabase.from('products').update(patch).eq('id', id);
-    if (error) throw error;
+    const data = await protectedWrite(() => supabase.from('products').update(patch).eq('id', id).select('id'));
+    if (!data || data.length !== 1) throw new Error('Kein Produkt aktualisiert. Bitte neu laden und erneut versuchen.');
   }
 
   // Rendering
@@ -780,6 +841,7 @@
           await updateProductMeta(id, { min_required: val });
           updateProductCacheEntry(id, { min_required: val });
         } catch (e) {
+          input.value = normalizeMinRequired((productsCache.find(p => String(p.id) === String(id)) || {}).min_required);
           alert('Speichern fehlgeschlagen: ' + e.message);
         }
       });
@@ -793,6 +855,7 @@
           updateProductCacheEntry(id, { below_manual: val });
           renderMinTable(productsCache);
         } catch (e) {
+          input.checked = !val;
           alert('Speichern fehlgeschlagen: ' + e.message);
         }
       });
@@ -807,6 +870,7 @@
           renderMinTable(productsCache);
           await loadProducts();
         } catch (e) {
+          input.checked = !val;
           alert('Speichern fehlgeschlagen: ' + e.message);
         }
       });
@@ -932,10 +996,7 @@
   if (el.btnImportCSV) {
     el.btnImportCSV.addEventListener('click', async () => {
       try {
-        await ensureClient();
-        // Require authenticated session for inserts/updates due to RLS
-        const { data: { user } } = await supabase.auth.getUser();
-        if (!user) { alert('Bitte zuerst anmelden (oben rechts), bevor CSV importiert wird.'); return; }
+        await requireWriteSession();
       } catch (e) {
         alert(e.message);
         return;
@@ -1181,6 +1242,8 @@
     const qty = el.qty.value ? Number(el.qty.value) : null;
     if (!product_id) { alert('Bitte Produkt wählen.'); return; }
     if (!expiry) { alert('Bitte Ablaufdatum wählen.'); return; }
+    if (el.btnSave.disabled) return;
+    el.btnSave.disabled = true;
     try {
       const exists = await hasExistingActiveItem(product_id, expiry);
       if (exists) {
@@ -1197,19 +1260,29 @@
       await renderLists();
     } catch (e) {
       el.saveMsg.textContent = 'Fehler: ' + e.message;
+    } finally {
+      el.btnSave.disabled = false;
     }
   });
 
   el.btnLogin.addEventListener('click', signIn);
-  el.btnNavLogin.addEventListener('click', () => setActiveView('auth'));
+  el.btnNavLogin.addEventListener('click', openLogin);
   el.btnNavLogout.addEventListener('click', signOut);
 
   // Init
   (async function init() {
     if (supabase) {
-      supabase.auth.onAuthStateChange(() => { refreshAuthUI(); });
-      await refreshAuthUI();
+      supabase.auth.onAuthStateChange((_event, session) => {
+        renderAuthUI(session);
+      });
+      try {
+        const { data, error } = await supabase.auth.getSession();
+        if (!error) renderAuthUI(data && data.session);
+      } catch (_) { /* Public read access remains available. */ }
     }
-    await loadAll();
+    try { await loadAll(); } catch (e) {
+      initialLoadFailed = true;
+      showToast('Daten konnten nicht geladen werden: ' + e.message, 4000);
+    }
   })();
 })();
